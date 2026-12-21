@@ -1,0 +1,665 @@
+name: Omnitium (OmniScript .omni) -> Rust + PWA IDE + Exports
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Export target"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - android
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------
+  # 1. Bootstrap transpiler.py, template, game.omni, and PWA IDE
+  # ---------------------------------------------------------
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Write template/Cargo.toml, starter game.omni, and transpiler.py
+        run: |
+          mkdir -p template/src ide
+
+          # Cargo.toml with audio enabled
+          cat << 'EOF' > template/Cargo.toml
+          [package]
+          name = "omnitium_game"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          macroquad = { version = "0.4", features = ["audio"] }
+          EOF
+
+          # Starter game.omni (only created if missing so your edits stay safe)
+          if [ ! -f game.omni ]; then
+            cat << 'EOF' > game.omni
+          title "My Omnitium Game"
+          player = 0, 0, 0
+
+          joystick example 120, screenh - 120 radius 60
+          example.movedbody = player
+          example.movedist = 0.1
+
+          frame:
+              clear sky
+              cam 0, 2, 6 to 0, 0, 0
+              cube player.x, player.y, player.z size 2, 1, 0.5 color blue
+
+              ui
+              joystick example
+              text "Omnitium" screenw / 2 - 55, 30 color white
+              button "Reset" screenw - 100, 20:
+                  player = vec3(0.0, 0.0, 0.0)
+          EOF
+          fi
+
+          # Full OmniScript (.omni) -> Macroquad Rust transpiler
+          cat << 'EOF' > transpiler.py
+          import re
+          import sys
+          from pathlib import Path
+
+          COLORS = {
+              "sky": "SKYBLUE", "blue": "BLUE", "red": "RED",
+              "green": "GREEN", "white": "WHITE", "black": "BLACK",
+              "yellow": "YELLOW", "gray": "GRAY", "orange": "ORANGE",
+              "purple": "PURPLE", "pink": "PINK",
+          }
+
+          def col(name: str) -> str:
+              return COLORS.get(name.strip().lower(), "WHITE")
+
+          def num(v: str) -> str:
+              return f"({v.strip()}) as f32"
+
+          def parse_size(raw: str, dims: int = 3) -> str:
+              parts = [num(p) for p in raw.split(",")]
+              if len(parts) == 1:
+                  parts = parts * dims
+              if dims == 3:
+                  return f"vec3({parts[0]}, {parts[1]}, {parts[2]})"
+              return f"vec2({parts[0]}, {parts[1]})"
+
+          JOYSTICK_STRUCT = '''
+          struct ClJoystick {
+              pos: Vec2,
+              radius: f32,
+              movedist: f32,
+              touch_id: Option<u64>,
+          }
+
+          impl ClJoystick {
+              fn new(x: f32, y: f32, radius: f32) -> Self {
+                  Self {
+                      pos: vec2(x, y),
+                      radius,
+                      movedist: 0.08,
+                      touch_id: None,
+                  }
+              }
+
+              fn update_and_draw(&mut self, touches: &[Touch], body: Option<&mut Vec3>) {
+                  let mut active = None;
+                  for t in touches {
+                      if self.touch_id == Some(t.id) {
+                          active = Some(t);
+                          break;
+                      }
+                      if self.touch_id.is_none()
+                          && t.phase == TouchPhase::Started
+                          && t.position.distance(self.pos) <= self.radius * 1.4
+                      {
+                          self.touch_id = Some(t.id);
+                          active = Some(t);
+                          break;
+                      }
+                  }
+
+                  let mut dir = vec2(0.0, 0.0);
+                  let mut strength = 0.0;
+
+                  if let Some(t) = active {
+                      let delta = t.position - self.pos;
+                      let len = delta.length();
+                      if len > 0.001 {
+                          let clamped = len.min(self.radius);
+                          dir = delta / len;
+                          strength = clamped / self.radius;
+                      }
+                  } else {
+                      self.touch_id = None;
+                  }
+
+                  if let Some(b) = body {
+                      b.x += dir.x * strength * self.movedist;
+                      b.y -= dir.y * strength * self.movedist;
+                  }
+
+                  let knob = self.pos + dir * (strength * self.radius);
+                  draw_circle(self.pos.x, self.pos.y, self.radius, Color::new(1.0, 1.0, 1.0, 0.25));
+                  draw_circle_lines(self.pos.x, self.pos.y, self.radius, 2.0, Color::new(1.0, 1.0, 1.0, 0.6));
+                  draw_circle(knob.x, knob.y, self.radius * 0.4, Color::new(1.0, 1.0, 1.0, 0.8));
+              }
+          }
+          '''
+
+          def transpile(src: str) -> str:
+              title = "Omnitium"
+              setup_lines = ["    let mut _light = vec3(1.0, -1.0, 1.0);"]
+              loop_lines = [
+                  "        let screenw: f32 = screen_width();",
+                  "        let screenh: f32 = screen_height();",
+                  "        let _touches = touches();",
+                  "        let _touching = !_touches.is_empty();",
+                  "        let _tapped = _touches.iter().any(|t| t.phase == TouchPhase::Started);",
+                  "        let touchx: f32 = _touches.first().map(|t| t.position.x).unwrap_or(0.0);",
+                  "        let touchy: f32 = _touches.first().map(|t| t.position.y).unwrap_or(0.0);",
+              ]
+              in_loop = False
+              indent_stack = []
+              uses_joystick = False
+              joystick_targets = {}
+              joystick_pos = {}
+
+              for raw in src.splitlines():
+                  s = raw.strip()
+                  if not s or s.startswith("#"):
+                      continue
+
+                  indent = len(raw) - len(raw.lstrip(" "))
+
+                  if in_loop:
+                      while indent_stack and indent < indent_stack[-1]:
+                          indent_stack.pop()
+                          loop_lines.append("        " + "    " * len(indent_stack) + "}")
+
+                  if not in_loop:
+                      if m := re.match(r'^title\s+"(.+)"$', s):
+                          title = m.group(1)
+                      elif m := re.match(r'^sound\s+(\w+)\s+"(.+)"$', s):
+                          name, path = m.groups()
+                          setup_lines.append(f'    let {name} = load_sound("{path}").await.unwrap();')
+                      elif m := re.match(r'^image\s+(\w+)\s+"(.+)"$', s):
+                          name, path = m.groups()
+                          setup_lines.append(f'    let {name} = load_texture("{path}").await.unwrap();')
+                      elif m := re.match(r'^joystick\s+(\w+)\s+([^,]+),\s*(.+?)\s+radius\s+(\S+)$', s):
+                          uses_joystick = True
+                          name, jx, jy, jr = m.groups()
+                          joystick_targets[name] = None
+                          joystick_pos[name] = (jx.strip(), jy.strip())
+                          setup_lines.append(
+                              f"    let mut {name} = ClJoystick::new(0.0, 0.0, {num(jr)});"
+                          )
+                      elif m := re.match(r'^(\w+)\.movedbody\s*=\s*(\w+)$', s):
+                          jname, target = m.groups()
+                          joystick_targets[jname] = target
+                      elif m := re.match(r'^(\w+)\.movedist\s*=\s*(.+)$', s):
+                          jname, val = m.groups()
+                          setup_lines.append(f"    {jname}.movedist = {num(val)};")
+                      elif s == "frame:":
+                          in_loop = True
+                      elif m := re.match(r'^(\w+)\s*=\s*([^,]+),\s*([^,]+),\s*(\S+)$', s):
+                          name, vx, vy, vz = m.groups()
+                          setup_lines.append(
+                              f"    let mut {name} = vec3({num(vx)}, {num(vy)}, {num(vz)});"
+                          )
+                      elif m := re.match(r'^(\w+)\s*=\s*(.+)$', s):
+                          name, val = m.group(1), m.group(2).strip()
+                          if re.match(r'^-?\d+(\.\d+)?$', val):
+                              val = val if "." in val else f"{val}.0"
+                              setup_lines.append(f"    let mut {name}: f32 = {val};")
+                          else:
+                              setup_lines.append(f"    let mut {name} = {val};")
+                      continue
+
+                  pad = "        " + "    " * len(indent_stack)
+
+                  if m := re.match(r'^joystick\s+(\w+)$', s):
+                      jname = m.group(1)
+                      jx, jy = joystick_pos[jname]
+                      loop_lines.append(f"{pad}{jname}.pos = vec2({num(jx)}, {num(jy)});")
+                      target = joystick_targets.get(jname)
+                      if target:
+                          loop_lines.append(f"{pad}{jname}.update_and_draw(&_touches, Some(&mut {target}));")
+                      else:
+                          loop_lines.append(f"{pad}{jname}.update_and_draw(&_touches, None);")
+                  elif m := re.match(r'^if\s+touchbox\s+([^,]+),\s*(.+?)\s+size\s+([^,]+),\s*(\S+):$', s):
+                      bx, by, bw, bh = m.groups()
+                      loop_lines.append(
+                          f"{pad}if _touches.iter().any(|t| t.position.x >= {num(bx)} && "
+                          f"t.position.x <= {num(bx)} + {num(bw)} && "
+                          f"t.position.y >= {num(by)} && "
+                          f"t.position.y <= {num(by)} + {num(bh)}) {{"
+                      )
+                      indent_stack.append(indent + 4)
+                  elif m := re.match(r'^if\s+touch\s*:\s*(.+)$', s):
+                      loop_lines.append(f"{pad}if _touching {{ {m.group(1).strip()}; }}")
+                  elif s == "if touch:":
+                      loop_lines.append(f"{pad}if _touching {{")
+                      indent_stack.append(indent + 4)
+                  elif m := re.match(r'^if\s+tap\s*:\s*(.+)$', s):
+                      loop_lines.append(f"{pad}if _tapped {{ {m.group(1).strip()}; }}")
+                  elif s == "if tap:":
+                      loop_lines.append(f"{pad}if _tapped {{")
+                      indent_stack.append(indent + 4)
+                  elif m := re.match(r'^if\s+(\w+)\s*:\s*(.+)$', s):
+                      key, body = m.group(1).capitalize(), m.group(2).strip()
+                      loop_lines.append(f"{pad}if is_key_down(KeyCode::{key}) {{ {body}; }}")
+                  elif m := re.match(r'^if\s+(\w+):$', s):
+                      key = m.group(1).capitalize()
+                      loop_lines.append(f"{pad}if is_key_down(KeyCode::{key}) {{")
+                      indent_stack.append(indent + 4)
+                  elif m := re.match(r'^play\s+(\w+)$', s):
+                      loop_lines.append(f"{pad}play_sound_once(&{m.group(1)});")
+                  elif m := re.match(r'^clear\s+(\w+)$', s):
+                      loop_lines.append(f"{pad}clear_background({col(m.group(1))});")
+                  elif m := re.match(r'^cam\s+([^,]+),\s*([^,]+),\s*(\S+)\s+to\s+([^,]+),\s*([^,]+),\s*(\S+)$', s):
+                      px, py, pz, tx, ty, tz = m.groups()
+                      loop_lines.append(
+                          f"{pad}set_camera(&Camera3D {{\n"
+                          f"{pad}    position: vec3({num(px)}, {num(py)}, {num(pz)}),\n"
+                          f"{pad}    target: vec3({num(tx)}, {num(ty)}, {num(tz)}),\n"
+                          f"{pad}    ..Default::default()\n"
+                          f"{pad}}});"
+                      )
+                  elif m := re.match(r'^light\s+([^,]+),\s*([^,]+),\s*(\S+)$', s):
+                      lx, ly, lz = m.groups()
+                      loop_lines.append(f"{pad}_light = vec3({num(lx)}, {num(ly)}, {num(lz)}).normalize_or_zero();")
+                  elif m := re.match(r'^cube\s+([^,]+),\s*([^,]+),\s*(\S+)\s+size\s+(.+?)\s+color\s+(\w+)$', s):
+                      x, y, z, sz, c = m.groups()
+                      loop_lines.append(
+                          f"{pad}draw_cube(vec3({num(x)}, {num(y)}, {num(z)}), "
+                          f"{parse_size(sz, 3)}, None, {col(c)});"
+                      )
+                  elif m := re.match(r'^sphere\s+([^,]+),\s*([^,]+),\s*(\S+)\s+radius\s+(\S+)\s+color\s+(\w+)$', s):
+                      x, y, z, r, c = m.groups()
+                      loop_lines.append(
+                          f"{pad}draw_sphere(vec3({num(x)}, {num(y)}, {num(z)}), {num(r)}, None, {col(c)});"
+                      )
+                  elif m := re.match(r'^plane\s+([^,]+),\s*([^,]+),\s*(\S+)\s+size\s+(.+?)\s+color\s+(\w+)$', s):
+                      x, y, z, sz, c = m.groups()
+                      loop_lines.append(
+                          f"{pad}draw_plane(vec3({num(x)}, {num(y)}, {num(z)}), "
+                          f"{parse_size(sz, 2)}, None, {col(c)});"
+                      )
+                  elif s == "ui":
+                      loop_lines.append(f"{pad}set_default_camera();")
+                  elif m := re.match(r'^image\s+(\w+)\s+([^,]+),\s*(.+?)(?:\s+size\s+([^,]+),\s*(\S+))?$', s):
+                      name, x, y, w, h = m.groups()
+                      if w and h:
+                          loop_lines.append(
+                              f"{pad}draw_texture_ex(&{name}, {num(x)}, {num(y)}, WHITE, "
+                              f"DrawTextureParams {{ dest_size: Some(vec2({num(w)}, {num(h)})), ..Default::default() }});"
+                          )
+                      else:
+                          loop_lines.append(f"{pad}draw_texture(&{name}, {num(x)}, {num(y)}, WHITE);")
+                  elif m := re.match(r'^text\s+"(.+)"\s+([^,]+),\s*(.+?)(?:\s+size\s+(\S+))?(?:\s+color\s+(\w+))?$', s):
+                      msg, x, y, sz, c = m.groups()
+                      loop_lines.append(
+                          f'{pad}draw_text("{msg}", {num(x)}, {num(y)}, {num(sz or "28")}, {col(c) if c else "WHITE"});'
+                      )
+                  elif m := re.match(r'^button\s+"(.+)"\s+([^,]+),\s*(.+):$', s):
+                      label, x, y = m.groups()
+                      loop_lines.append(
+                          f'{pad}if macroquad::ui::root_ui().button(vec2({num(x)}, {num(y)}), "{label}") {{'
+                      )
+                      indent_stack.append(indent + 4)
+                  elif m := re.match(r'^rect\s+([^,]+),\s*(.+?)\s+size\s+([^,]+),\s*(\S+)\s+color\s+(\w+)$', s):
+                      x, y, w, h, c = m.groups()
+                      loop_lines.append(f"{pad}draw_rectangle({num(x)}, {num(y)}, {num(w)}, {num(h)}, {col(c)});")
+                  elif m := re.match(r'^circle\s+([^,]+),\s*(.+?)\s+radius\s+(\S+)\s+color\s+(\w+)$', s):
+                      x, y, r, c = m.groups()
+                      loop_lines.append(f"{pad}draw_circle({num(x)}, {num(y)}, {num(r)}, {col(c)});")
+                  elif re.match(r'^[\w.]+\s*=\s*.+$', s):
+                      loop_lines.append(f"{pad}{s};")
+
+              while indent_stack:
+                  indent_stack.pop()
+                  loop_lines.append("        " + "    " * len(indent_stack) + "}")
+
+              joystick_code = JOYSTICK_STRUCT if uses_joystick else ""
+              setup_block = "\n".join(setup_lines)
+              loop_block = "\n".join(loop_lines)
+
+              return f'''use macroquad::prelude::*;
+          use macroquad::audio::{{load_sound, play_sound_once}};
+          {joystick_code}
+          #[macroquad::main("{title}")]
+          async fn main() {{
+          {setup_block}
+
+              loop {{
+          {loop_block}
+
+                  next_frame().await
+              }}
+          }}
+          '''
+
+          if __name__ == "__main__":
+              omni_path = Path(sys.argv[1] if len(sys.argv) > 1 else "game.omni")
+              if omni_path.suffix != ".omni":
+                  raise SystemExit(f"Expected an OmniScript (.omni) file, got: {omni_path}")
+              out_path = Path(sys.argv[2] if len(sys.argv) > 2 else "template/src/main.rs")
+              out_path.parent.mkdir(parents=True, exist_ok=True)
+              out_path.write_text(transpile(omni_path.read_text()))
+              print(f"Transpiled {omni_path} -> {out_path}")
+          EOF
+
+      - name: Generate minimalistic PWA IDE (ide/)
+        run: |
+          cat << 'EOF' > ide/manifest.json
+          {
+            "name": "Omnitium IDE",
+            "short_name": "Omnitium",
+            "start_url": "./",
+            "display": "standalone",
+            "background_color": "#0d1117",
+            "theme_color": "#1f6feb",
+            "icons": [
+              {
+                "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%231f6feb'/><text x='50' y='60' font-size='28' text-anchor='middle' fill='white' font-family='monospace'>.omni</text></svg>",
+                "sizes": "192x192",
+                "type": "image/svg+xml"
+              }
+            ]
+          }
+          EOF
+
+          cat << 'EOF' > ide/sw.js
+          const CACHE = "omnitium-ide-v1";
+          self.addEventListener("install", e => {
+            e.waitUntil(caches.open(CACHE).then(c => c.addAll(["./", "./index.html", "./manifest.json"])));
+          });
+          self.addEventListener("fetch", e => {
+            e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));
+          });
+          EOF
+
+          cat << 'EOF' > ide/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>Omnitium IDE</title>
+            <link rel="manifest" href="./manifest.json" />
+            <meta name="theme-color" content="#1f6feb" />
+            <style>
+              * { box-sizing: border-box; }
+              body { margin: 0; font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; display: flex; flex-direction: column; height: 100vh; }
+              header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 14px; background: #161b22; border-bottom: 1px solid #30363d; }
+              h1 { margin: 0; font-size: 16px; }
+              .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+              button, select { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-size: 13px; cursor: pointer; }
+              button.primary { background: #1f6feb; border-color: #1f6feb; }
+              main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: #30363d; min-height: 0; }
+              @media (max-width: 720px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+              section { display: flex; flex-direction: column; background: #0d1117; min-height: 0; }
+              .label { padding: 6px 12px; font-size: 12px; color: #8b949e; background: #161b22; border-bottom: 1px solid #30363d; }
+              textarea, pre { flex: 1; margin: 0; padding: 12px; font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.5; background: #0d1117; color: #e6edf3; border: 0; outline: 0; resize: none; overflow: auto; }
+              #status { padding: 6px 14px; font-size: 12px; color: #8b949e; background: #161b22; border-top: 1px solid #30363d; }
+            </style>
+          </head>
+          <body>
+            <header>
+              <h1>Omnitium (OmniScript .omni) IDE</h1>
+              <div class="actions">
+                <button class="primary" onclick="convert()">Convert to Rust</button>
+                <button onclick="download('game.omni', document.getElementById('omni').value)">Save .omni</button>
+                <button onclick="download('main.rs', document.getElementById('rs').textContent)">Save main.rs</button>
+                <select id="target">
+                  <option value="all">Export: Windows + Android</option>
+                  <option value="windows">Export: Windows (.exe)</option>
+                  <option value="android">Export: Android (.apk)</option>
+                </select>
+                <button onclick="triggerExport()">Export Template</button>
+              </div>
+            </header>
+            <main>
+              <section>
+                <div class="label">game.omni</div>
+                <textarea id="omni" spellcheck="false">title "My Omnitium Game"
+          player = 0, 0, 0
+
+          joystick example 120, screenh - 120 radius 60
+          example.movedbody = player
+          example.movedist = 0.1
+
+          frame:
+              clear sky
+              cam 0, 2, 6 to 0, 0, 0
+              cube player.x, player.y, player.z size 2, 1, 0.5 color blue
+
+              ui
+              joystick example
+              text "Omnitium" screenw / 2 - 55, 30 color white
+              button "Reset" screenw - 100, 20:
+                  player = vec3(0.0, 0.0, 0.0)</textarea>
+              </section>
+              <section>
+                <div class="label">Generated Rust (template/src/main.rs)</div>
+                <pre id="rs"></pre>
+              </section>
+            </main>
+            <div id="status">Ready (offline PWA enabled)</div>
+            <script>
+              const COLORS = { sky:"SKYBLUE", blue:"BLUE", red:"RED", green:"GREEN", white:"WHITE", black:"BLACK", yellow:"YELLOW", gray:"GRAY", orange:"ORANGE", purple:"PURPLE", pink:"PINK" };
+              const col = n => COLORS[(n || "").trim().toLowerCase()] || "WHITE";
+              const num = v => `(${v.trim()}) as f32`;
+              const parseSize = (raw, dims=3) => {
+                let p = raw.split(",").map(num);
+                if (p.length === 1) p = Array(dims).fill(p[0]);
+                return dims === 3 ? `vec3(${p[0]}, ${p[1]}, ${p[2]})` : `vec2(${p[0]}, ${p[1]})`;
+              };
+              const JOY = `\nstruct ClJoystick { pos: Vec2, radius: f32, movedist: f32, touch_id: Option<u64> }\nimpl ClJoystick {\n    fn new(x: f32, y: f32, radius: f32) -> Self { Self { pos: vec2(x, y), radius, movedist: 0.08, touch_id: None } }\n    fn update_and_draw(&mut self, touches: &[Touch], body: Option<&mut Vec3>) {\n        let mut active = None;\n        for t in touches {\n            if self.touch_id == Some(t.id) { active = Some(t); break; }\n            if self.touch_id.is_none() && t.phase == TouchPhase::Started && t.position.distance(self.pos) <= self.radius * 1.4 { self.touch_id = Some(t.id); active = Some(t); break; }\n        }\n        let (mut dir, mut strength) = (vec2(0.0, 0.0), 0.0);\n        if let Some(t) = active { let d = t.position - self.pos; let len = d.length(); if len > 0.001 { dir = d / len; strength = len.min(self.radius) / self.radius; } } else { self.touch_id = None; }\n        if let Some(b) = body { b.x += dir.x * strength * self.movedist; b.y -= dir.y * strength * self.movedist; }\n        let knob = self.pos + dir * (strength * self.radius);\n        draw_circle(self.pos.x, self.pos.y, self.radius, Color::new(1.0,1.0,1.0,0.25));\n        draw_circle_lines(self.pos.x, self.pos.y, self.radius, 2.0, Color::new(1.0,1.0,1.0,0.6));\n        draw_circle(knob.x, knob.y, self.radius * 0.4, Color::new(1.0,1.0,1.0,0.8));\n    }\n}\n`;
+
+              function transpile(src) {
+                let title = "Omnitium", setup = ["    let mut _light = vec3(1.0, -1.0, 1.0);"];
+                let loop = [
+                  "        let screenw: f32 = screen_width();",
+                  "        let screenh: f32 = screen_height();",
+                  "        let _touches = touches();",
+                  "        let _touching = !_touches.is_empty();",
+                  "        let _tapped = _touches.iter().any(|t| t.phase == TouchPhase::Started);",
+                  "        let touchx: f32 = _touches.first().map(|t| t.position.x).unwrap_or(0.0);",
+                  "        let touchy: f32 = _touches.first().map(|t| t.position.y).unwrap_or(0.0);"
+                ];
+                let inLoop = false, stack = [], usesJoy = false, jTarget = {}, jPos = {};
+                for (const raw of src.split(/\r?\n/)) {
+                  const s = raw.trim();
+                  if (!s || s.startsWith("#")) continue;
+                  const indent = raw.length - raw.replace(/^ +/, "").length;
+                  if (inLoop) while (stack.length && indent < stack[stack.length-1]) { stack.pop(); loop.push("        " + "    ".repeat(stack.length) + "}"); }
+                  let m;
+                  if (!inLoop) {
+                    if ((m = s.match(/^title\s+"(.+)"$/))) title = m[1];
+                    else if ((m = s.match(/^sound\s+(\w+)\s+"(.+)"$/))) setup.push(`    let ${m[1]} = load_sound("${m[2]}").await.unwrap();`);
+                    else if ((m = s.match(/^image\s+(\w+)\s+"(.+)"$/))) setup.push(`    let ${m[1]} = load_texture("${m[2]}").await.unwrap();`);
+                    else if ((m = s.match(/^joystick\s+(\w+)\s+([^,]+),\s*(.+?)\s+radius\s+(\S+)$/))) { usesJoy = true; jTarget[m[1]] = null; jPos[m[1]] = [m[2].trim(), m[3].trim()]; setup.push(`    let mut ${m[1]} = ClJoystick::new(0.0, 0.0, ${num(m[4])});`); }
+                    else if ((m = s.match(/^(\w+)\.movedbody\s*=\s*(\w+)$/))) jTarget[m[1]] = m[2];
+                    else if ((m = s.match(/^(\w+)\.movedist\s*=\s*(.+)$/))) setup.push(`    ${m[1]}.movedist = ${num(m[2])};`);
+                    else if (s === "frame:") inLoop = true;
+                    else if ((m = s.match(/^(\w+)\s*=\s*([^,]+),\s*([^,]+),\s*(\S+)$/))) setup.push(`    let mut ${m[1]} = vec3(${num(m[2])}, ${num(m[3])}, ${num(m[4])});`);
+                    else if ((m = s.match(/^(\w+)\s*=\s*(.+)$/))) {
+                      const val = /^-?\d+(\.\d+)?$/.test(m[2]) ? (m[2].includes(".") ? m[2] : m[2]+".0") : m[2];
+                      setup.push(/^-?\d/.test(val) ? `    let mut ${m[1]}: f32 = ${val};` : `    let mut ${m[1]} = ${val};`);
+                    }
+                    continue;
+                  }
+                  const pad = "        " + "    ".repeat(stack.length);
+                  if ((m = s.match(/^joystick\s+(\w+)$/))) {
+                    const [jx, jy] = jPos[m[1]] || ["0", "0"];
+                    loop.push(`${pad}${m[1]}.pos = vec2(${num(jx)}, ${num(jy)});`);
+                    loop.push(jTarget[m[1]] ? `${pad}${m[1]}.update_and_draw(&_touches, Some(&mut ${jTarget[m[1]]}));` : `${pad}${m[1]}.update_and_draw(&_touches, None);`);
+                  }
+                  else if ((m = s.match(/^if\s+touchbox\s+([^,]+),\s*(.+?)\s+size\s+([^,]+),\s*(\S+):$/))) { loop.push(`${pad}if _touches.iter().any(|t| t.position.x >= ${num(m[1])} && t.position.x <= ${num(m[1])} + ${num(m[3])} && t.position.y >= ${num(m[2])} && t.position.y <= ${num(m[2])} + ${num(m[4])}) {`); stack.push(indent+4); }
+                  else if ((m = s.match(/^if\s+touch\s*:\s*(.+)$/))) loop.push(`${pad}if _touching { ${m[1].trim()}; }`);
+                  else if (s === "if touch:") { loop.push(`${pad}if _touching {`); stack.push(indent+4); }
+                  else if ((m = s.match(/^if\s+tap\s*:\s*(.+)$/))) loop.push(`${pad}if _tapped { ${m[1].trim()}; }`);
+                  else if (s === "if tap:") { loop.push(`${pad}if _tapped {`); stack.push(indent+4); }
+                  else if ((m = s.match(/^if\s+(\w+)\s*:\s*(.+)$/))) loop.push(`${pad}if is_key_down(KeyCode::${m[1][0].toUpperCase()+m[1].slice(1)}) { ${m[2].trim()}; }`);
+                  else if ((m = s.match(/^if\s+(\w+):$/))) { loop.push(`${pad}if is_key_down(KeyCode::${m[1][0].toUpperCase()+m[1].slice(1)}) {`); stack.push(indent+4); }
+                  else if ((m = s.match(/^play\s+(\w+)$/))) loop.push(`${pad}play_sound_once(&${m[1]});`);
+                  else if ((m = s.match(/^clear\s+(\w+)$/))) loop.push(`${pad}clear_background(${col(m[1])});`);
+                  else if ((m = s.match(/^cam\s+([^,]+),\s*([^,]+),\s*(\S+)\s+to\s+([^,]+),\s*([^,]+),\s*(\S+)$/))) loop.push(`${pad}set_camera(&Camera3D { position: vec3(${num(m[1])}, ${num(m[2])}, ${num(m[3])}), target: vec3(${num(m[4])}, ${num(m[5])}, ${num(m[6])}), ..Default::default() });`);
+                  else if ((m = s.match(/^light\s+([^,]+),\s*([^,]+),\s*(\S+)$/))) loop.push(`${pad}_light = vec3(${num(m[1])}, ${num(m[2])}, ${num(m[3])}).normalize_or_zero();`);
+                  else if ((m = s.match(/^cube\s+([^,]+),\s*([^,]+),\s*(\S+)\s+size\s+(.+?)\s+color\s+(\w+)$/))) loop.push(`${pad}draw_cube(vec3(${num(m[1])}, ${num(m[2])}, ${num(m[3])}), ${parseSize(m[4],3)}, None, ${col(m[5])});`);
+                  else if ((m = s.match(/^sphere\s+([^,]+),\s*([^,]+),\s*(\S+)\s+radius\s+(\S+)\s+color\s+(\w+)$/))) loop.push(`${pad}draw_sphere(vec3(${num(m[1])}, ${num(m[2])}, ${num(m[3])}), ${num(m[4])}, None, ${col(m[5])});`);
+                  else if ((m = s.match(/^plane\s+([^,]+),\s*([^,]+),\s*(\S+)\s+size\s+(.+?)\s+color\s+(\w+)$/))) loop.push(`${pad}draw_plane(vec3(${num(m[1])}, ${num(m[2])}, ${num(m[3])}), ${parseSize(m[4],2)}, None, ${col(m[5])});`);
+                  else if (s === "ui") loop.push(`${pad}set_default_camera();`);
+                  else if ((m = s.match(/^image\s+(\w+)\s+([^,]+),\s*(.+?)(?:\s+size\s+([^,]+),\s*(\S+))?$/))) loop.push(m[4] ? `${pad}draw_texture_ex(&${m[1]}, ${num(m[2])}, ${num(m[3])}, WHITE, DrawTextureParams { dest_size: Some(vec2(${num(m[4])}, ${num(m[5])})), ..Default::default() });` : `${pad}draw_texture(&${m[1]}, ${num(m[2])}, ${num(m[3])}, WHITE);`);
+                  else if ((m = s.match(/^text\s+"(.+)"\s+([^,]+),\s*(.+?)(?:\s+size\s+(\S+))?(?:\s+color\s+(\w+))?$/))) loop.push(`${pad}draw_text("${m[1]}", ${num(m[2])}, ${num(m[3])}, ${num(m[4]||"28")}, ${col(m[5]||"white")});`);
+                  else if ((m = s.match(/^button\s+"(.+)"\s+([^,]+),\s*(.+):$/))) { loop.push(`${pad}if macroquad::ui::root_ui().button(vec2(${num(m[2])}, ${num(m[3])}), "${m[1]}") {`); stack.push(indent+4); }
+                  else if ((m = s.match(/^rect\s+([^,]+),\s*(.+?)\s+size\s+([^,]+),\s*(\S+)\s+color\s+(\w+)$/))) loop.push(`${pad}draw_rectangle(${num(m[1])}, ${num(m[2])}, ${num(m[3])}, ${num(m[4])}, ${col(m[5])});`);
+                  else if ((m = s.match(/^circle\s+([^,]+),\s*(.+?)\s+radius\s+(\S+)\s+color\s+(\w+)$/))) loop.push(`${pad}draw_circle(${num(m[1])}, ${num(m[2])}, ${num(m[3])}, ${col(m[4])});`);
+                  else if (/^[\w.]+\s*=\s*.+$/.test(s)) loop.push(`${pad}${s};`);
+                }
+                while (stack.length) { stack.pop(); loop.push("        " + "    ".repeat(stack.length) + "}"); }
+                return `use macroquad::prelude::*;\nuse macroquad::audio::{load_sound, play_sound_once};\n${usesJoy ? JOY : ""}\n#[macroquad::main("${title}")]\nasync fn main() {\n${setup.join("\n")}\n\n    loop {\n${loop.join("\n")}\n\n        next_frame().await\n    }\n}\n`;
+              }
+
+              function convert() {
+                document.getElementById("rs").textContent = transpile(document.getElementById("omni").value);
+                document.getElementById("status").textContent = "Converted .omni -> main.rs";
+              }
+              function download(name, text) {
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+                a.download = name; a.click();
+              }
+              async function triggerExport() {
+                const repo = prompt("GitHub repo (owner/repo):", localStorage.getItem("omni_repo") || "");
+                const token = prompt("GitHub token (workflow + contents scope):", localStorage.getItem("omni_token") || "");
+                if (!repo || !token) return;
+                localStorage.setItem("omni_repo", repo); localStorage.setItem("omni_token", token);
+                const target = document.getElementById("target").value;
+                document.getElementById("status").textContent = `Triggering ${target} export on ${repo}...`;
+                const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/main.yml/dispatches`, {
+                  method: "POST",
+                  headers: { "Authorization": `Bearer ${token}`, "Accept": "application/vnd.github+json" },
+                  body: JSON.stringify({ ref: "main", inputs: { target } })
+                });
+                document.getElementById("status").textContent = res.ok
+                  ? `Export started (${target})! Check GitHub Actions for artifacts.`
+                  : `Export failed (${res.status}): check repo/token permissions.`;
+              }
+
+              document.getElementById("omni").addEventListener("input", convert);
+              convert();
+              if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js");
+            </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Run transpiler (game.omni -> template/src/main.rs)
+        run: python3 transpiler.py game.omni template/src/main.rs
+
+      - name: Upload generated template
+        uses: actions/upload-artifact@v4
+        with:
+          name: macroquad-template
+          path: template/
+
+      - name: Upload PWA IDE for Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ide/
+
+  # ---------------------------------------------------------
+  # 2. Deploy PWA IDE to GitHub Pages
+  # ---------------------------------------------------------
+  deploy-ide:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy PWA IDE
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # ---------------------------------------------------------
+  # 3. Build Windows .exe
+  # ---------------------------------------------------------
+  build-windows:
+    needs: prepare
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
+    runs-on: windows-latest
+    steps:
+      - name: Download generated template
+        uses: actions/download-artifact@v4
+        with:
+          name: macroquad-template
+          path: template
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            template/target
+          key: win-${{ hashFiles('template/Cargo.toml') }}
+
+      - name: Build Windows Release (.exe)
+        working-directory: template
+        run: cargo build --release
+
+      - name: Upload Windows .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnitium-windows
+          path: template/target/release/*.exe
+
+  # ---------------------------------------------------------
+  # 4. Build Android .apk via cargo-quad-apk Docker image
+  # ---------------------------------------------------------
+  build-android:
+    needs: prepare
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android'
+    runs-on: ubuntu-latest
+    container:
+      image: notfl3/cargo-apk:latest
+    steps:
+      - name: Download generated template
+        uses: actions/download-artifact@v4
+        with:
+          name: macroquad-template
+          path: template
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            template/target
+          key: android-${{ hashFiles('template/Cargo.toml') }}
+
+      - name: Build Android APK
+        working-directory: template
+        run: cargo quad-apk build --release
+
+      - name: Upload Android .apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnitium-android
+          path: template/target/android-artifacts/release/apk/*.apk
